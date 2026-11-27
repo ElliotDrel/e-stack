@@ -6,7 +6,7 @@ When you're working in this repo, you're doing one of two things: improving an e
 
 One naming note: "the skill folder" means `~/.agents/skills/` — that's where Codex and OpenClaw read from. Claude reads from `~/.claude/skills/`, which is just a symlink into the agents folder. The agents folder is the source of truth; don't edit the claude copy directly.
 
-The same split applies inside this repo, one level down: this repo's own dev-tooling skill lives at `.agents/skills/manage-e-stack/` (source of truth, tracked in git). `.claude/skills/` is a local directory junction pointing at `.agents/skills/` — untracked, gitignored, regenerated per machine. Don't edit anything under `.claude/skills/` directly; edit `.agents/skills/manage-e-stack/` instead. `.claude/settings.json` is the one exception — it's Claude Code-only config, not agent-agnostic, so it stays a real file directly under `.claude/` rather than moving under `.agents/`.
+The same split applies inside this repo, one level down: this repo's own dev-tooling skill lives at `.agents/skills/manage-e-stack/` (source of truth, tracked in git). `.claude/skills` is a tracked relative symlink to `../.agents/skills`, committed so every checkout gets it. Edit `.agents/skills/manage-e-stack/`; both paths are the same files. `.claude/settings.json` is the one exception — it's Claude Code-only config, not agent-agnostic, so it stays a real file directly under `.claude/` rather than moving under `.agents/`.
 
 Where skills put their files matters to me. Durable internal skill state goes
 under `~/.e-stack/<skill-folder>/` — one directory I can find, back up, or
@@ -23,7 +23,7 @@ Two things I care enough about to name explicitly: publishing and syncing. Publi
 
 | Task | Action |
 |---|---|
-| Any change to a skill or hook | Invoke `manage-e-stack` (project-local skill at `.agents/skills/manage-e-stack/`, symlinked into `.claude/skills/manage-e-stack/`) |
+| Any change to a skill or hook | Invoke `manage-e-stack` (project-local skill at `.agents/skills/manage-e-stack/`, also visible at `.claude/skills/manage-e-stack/` through the symlink) |
 | Process a book, PDF, or other reference doc into a reusable on-demand skill | Invoke `estack-book-extractor` |
 | Skill authoring reference | Read `docs/skill-authoring.md` |
 | Hook authoring reference | Read `docs/hook-authoring.md` |
