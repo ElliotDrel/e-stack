@@ -119,8 +119,8 @@ SERPAPI_KEY=def456
 `~/.e-stack/.env`.
 
 The installer follows the same rule for its own settings — `ESTACK_SKILLS_DIR`,
-`ESTACK_HOOKS_DIR`, `ESTACK_BACKUP_DIR`, `ESTACK_NO_STATUSLINE`, and `ESTACK_HOME`
-all live in this file too. It is the pack's single settings file, not just its
+`ESTACK_HOOKS_DIR`, `ESTACK_BACKUP_DIR`, `ESTACK_NO_STATUSLINE`,
+`ESTACK_SKILL_PREFIX`, and `ESTACK_HOME` all live in this file too. It is the pack's single settings file, not just its
 credential file, so a new persistent setting belongs here under an `ESTACK_*`
 name rather than in a new JSON sidecar or marker file. A real environment variable wins so a one-off override works
 without editing the file.
@@ -197,6 +197,18 @@ Every skill and hook must be listed in two places:
 Allowed exceptions: mentions inside `references/` docs (prose about the skill's display name) and the `(<short>)` description prefix itself are not flagged as stale.
 
 The publish workflow runs `--all` as a hard gate. Run it locally before tagging if you've renamed a skill or edited its frontmatter.
+
+**Rule 5 is load-bearing, not just tidiness.** `ESTACK_SKILL_PREFIX=none` installs
+skills under their short names, and the installer produces that by rewriting
+`estack-<short>` to `<short>` in every packaged file on its way to disk — the
+`name:` line, cross-skill mentions in prose, slash commands in descriptions, and
+the self-referencing paths some skills use to run their own scripts
+(`~/.claude/skills/estack-book-extractor/scripts/extract_text.py`). One pattern
+finds all of them only because rule 5 guarantees every reference carries the
+prefix. Write a skill reference bare and it survives the rewrite as a name that
+does not exist on that install. Two things the rewrite deliberately leaves
+alone: a longer name a shorter one is a prefix of, and a filename like
+`estack-notify.ps1`, which keeps its name inside the renamed folder.
 
 ---
 

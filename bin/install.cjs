@@ -345,6 +345,110 @@ const IS_LOCAL = !__dirname.includes('node_modules');
 const DRY_RUN = process.argv.includes('--dry-run') ||
   (IS_LOCAL && !process.argv.includes('--install'));
 
+// ── Skill name prefix ──────────────────────────────────────────────────────
+// The package always ships skills prefixed (skills/estack-<short>/), and that
+// is what installs by default. ESTACK_SKILL_PREFIX=none installs them under
+// their short names instead: ~/.agents/skills/notify/, /notify, and every
+// cross-reference inside the skills rewritten to match.
+//
+//   --no-prefix              install short names, and write ESTACK_SKILL_PREFIX=none
+//   --prefix                 install prefixed, and clear the setting
+//   ESTACK_SKILL_PREFIX=none the same, for one run or permanently via the file
+//
+// Read fresh on every run — including the --silent and --startup auto-update
+// paths — so editing ~/.e-stack/.env and starting a new session reconciles an
+// existing install to whichever naming the file now asks for. The rename is
+// not a one-way door: the checksum manifest is keyed by installed name, so the
+// names from the previous mode read as retired skills and step 3b removes them
+// before step 8 installs the new ones.
+const SKILL_PREFIX = 'estack-';
+
+function prefixEnabled() {
+  if (process.argv.includes('--prefix')) return true;
+  if (process.argv.includes('--no-prefix')) return false;
+  return String(setting('ESTACK_SKILL_PREFIX') || '').trim().toLowerCase() !== 'none';
+}
+
+const PREFIXED = prefixEnabled();
+
+// The name a package skill installs under.
+function installedName(packageName) {
+  if (PREFIXED || !packageName.startsWith(SKILL_PREFIX)) return packageName;
+  return packageName.slice(SKILL_PREFIX.length);
+}
+
+// Persists an explicit --no-prefix / --prefix choice so later auto-updates keep
+// it. A bare ESTACK_SKILL_PREFIX in the environment is honored for the run but
+// deliberately not written to the file, matching --no-statusline.
+function persistPrefixChoice(dryRun) {
+  const optOut = process.argv.includes('--no-prefix');
+  const optIn = process.argv.includes('--prefix');
+  if (!optOut && !optIn) return;
+  if (dryRun) return;
+  writeSetting('ESTACK_SKILL_PREFIX', optOut ? 'none' : null);
+}
+
+// Matches a reference to one of this package's skills by its full prefixed
+// name, so unprefixed mode can rewrite `estack-notify` to `notify` everywhere
+// it appears: the `name:` line in frontmatter, cross-skill mentions in prose,
+// slash commands in descriptions, and the self-referencing install paths
+// several skills use to run their own scripts (estack-book-extractor's
+// SKILL.md shells out to ~/.claude/skills/estack-book-extractor/scripts/).
+//
+// Three exclusions keep it off things that are not skill references:
+//   (?<!\.e-stack…)    a state directory under ~/.e-stack/. That folder is
+//                      storage, not a skill reference, and it must not move
+//                      when the install name does — otherwise flipping the
+//                      setting orphans every saved config
+//                      (~/.e-stack/estack-flight-planner/config.json), and the
+//                      statusline stops finding the notify flag the notify
+//                      skill writes. Covers both the path form
+//                      (`~/.e-stack/estack-notify`) and the path.join argument
+//                      form (`'.e-stack', 'estack-notify'`).
+//   (?![-\w])          `estack-notify` inside `estack-notify-lib.ps1`, and any
+//                      longer skill name a shorter one is a prefix of
+//   (?!\.[A-Za-z0-9]+) `estack-notify.ps1`, a real file that keeps its name —
+//                      while still rewriting a sentence that ends
+//                      "...estack-prompt-builder-coach." where the dot is
+//                      punctuation rather than an extension
+//
+// It only has one pattern to find because scripts/check-skill-name.cjs already
+// gates that every mention of a skill inside the pack is written with the
+// prefix. Loosening that check would silently leave stale names behind here.
+let RENAME_PATTERN;
+
+function renamePattern() {
+  if (RENAME_PATTERN !== undefined) return RENAME_PATTERN;
+  let shortNames = [];
+  try {
+    shortNames = fs.readdirSync(PACKAGE_SKILLS_DIR, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.startsWith(SKILL_PREFIX))
+      .map((e) => e.name.slice(SKILL_PREFIX.length))
+      // Longest first so estack-prompt-builder-coach never matches as
+      // estack-prompt-builder with a stray "-coach" left behind.
+      .sort((a, b) => b.length - a.length);
+  } catch (_) { /* handled by the caller's own missing-skills-dir check */ }
+  RENAME_PATTERN = shortNames.length === 0 ? null : new RegExp(
+    '(?<!\\.e-stack[\'"]?[,/\\\\]\\s*[\'"]?)' +
+    SKILL_PREFIX + '(' + shortNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')' +
+    '(?![-\\w])(?!\\.[A-Za-z0-9]+)',
+    'g'
+  );
+  return RENAME_PATTERN;
+}
+
+// Rewrites skill references in one packaged file. A no-op in prefixed mode, so
+// a default install runs byte-for-byte the code path it always has. Binary
+// files are passed through untouched.
+function renameReferences(buffer) {
+  const pattern = renamePattern();
+  if (PREFIXED || pattern === null) return buffer;
+  if (buffer.subarray(0, 8192).includes(0)) return buffer;
+  const text = buffer.toString('utf8');
+  const renamed = text.replace(pattern, '$1');
+  return renamed === text ? buffer : Buffer.from(renamed, 'utf8');
+}
+
 // ── Deprecated skills ──────────────────────────────────────────────────────
 // Skills that were renamed or removed. The installer removes these on every
 // run so users don't end up with both the old and new name installed.
@@ -385,10 +489,16 @@ function walkDir(dir, base) {
   return files;
 }
 
-function computeFileHash(filePath) {
+// `fromPackage` hashes what the file will look like once installed rather than
+// as it sits in the package, so an unprefixed install's on-disk content still
+// matches its stored checksum and does not read as locally modified forever.
+// Installed files are hashed as-is: a user who hand-wrote a prefixed name back
+// into an unprefixed skill has modified it, and should be told so.
+function computeFileHash(filePath, fromPackage) {
   if (!fs.existsSync(filePath)) return null;
   const hash = crypto.createHash('sha256');
-  const raw = fs.readFileSync(filePath);
+  let raw = fs.readFileSync(filePath);
+  if (fromPackage) raw = renameReferences(raw);
   hash.update(Buffer.from(raw.toString('utf8').replace(/\r\n/g, '\n')));
   return hash.digest('hex');
 }
@@ -402,7 +512,7 @@ function syncStartupHookSources(dryRun) {
     const source = path.join(PACKAGE_HOOKS_DIR, filename);
     const destination = path.join(AGENTS_HOOKS_DIR, filename);
     if (!fs.existsSync(source)) continue;
-    const sourceHash = computeFileHash(source);
+    const sourceHash = computeFileHash(source, true);
     const destinationHash = computeFileHash(destination);
     if (sourceHash === destinationHash) continue;
     if (!dryRun) {
@@ -412,14 +522,14 @@ function syncStartupHookSources(dryRun) {
         fs.mkdirSync(path.dirname(backupDestination), { recursive: true });
         fs.copyFileSync(destination, backupDestination);
       }
-      fs.copyFileSync(source, destination);
+      copyPackageFile(source, destination);
     }
     updated.push(filename);
   }
   return updated;
 }
 
-function computeSkillHash(skillDir) {
+function computeSkillHash(skillDir, fromPackage) {
   // statSync (not lstat) so symlinked dirs hash their contents; plain files → null
   try {
     if (!fs.statSync(skillDir).isDirectory()) return null;
@@ -430,7 +540,8 @@ function computeSkillHash(skillDir) {
   const files = walkDir(skillDir, skillDir);
   for (const relPath of files) {
     const fullPath = path.join(skillDir, relPath);
-    const raw = fs.readFileSync(fullPath);
+    let raw = fs.readFileSync(fullPath);
+    if (fromPackage) raw = renameReferences(raw);
     hash.update(relPath.replace(/\\/g, '/'));
     hash.update(Buffer.from(raw.toString('utf8').replace(/\r\n/g, '\n')));
   }
@@ -444,6 +555,37 @@ function copyDir(src, dest) {
   fs.cpSync(src, dest, { recursive: true });
 }
 
+// Copies one packaged file, rewriting skill references on the way through.
+// The mode is carried over by hand because the content is rewritten rather
+// than copied, and several skills ship executable .sh scripts.
+function copyPackageFile(src, dest) {
+  if (PREFIXED) {
+    fs.copyFileSync(src, dest);
+    return;
+  }
+  fs.writeFileSync(dest, renameReferences(fs.readFileSync(src)));
+  try { fs.chmodSync(dest, fs.statSync(src).mode); } catch (_) {}
+}
+
+// copyDir for a packaged skill. In prefixed mode this is copyDir exactly.
+function copyPackageDir(src, dest) {
+  if (PREFIXED) {
+    copyDir(src, dest);
+    return;
+  }
+  if (fs.existsSync(dest)) {
+    fs.rmSync(dest, { recursive: true, force: true });
+  }
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyPackageDir(from, to);
+    else copyPackageFile(from, to);
+  }
+}
+
+// Takes an installed name — the backup mirrors what is actually on disk.
 function backupSkill(name) {
   const agentsDir = path.join(AGENTS_DIR, name);
   const installedDir = fs.existsSync(agentsDir) ? agentsDir : path.join(SKILLS_DIR, name);
@@ -527,6 +669,7 @@ function getSkillVersion(skillDir) {
 
 // Version of the currently installed copy of a skill (agents dir, falling
 // back to the legacy skills dir for pre-migration installs).
+// Takes an installed name.
 function getInstalledSkillVersion(name) {
   const agentsDir = path.join(AGENTS_DIR, name);
   if (fs.existsSync(agentsDir)) return getSkillVersion(agentsDir);
@@ -570,19 +713,35 @@ function collectUserDataFiles(dir) {
 // If a real (non-symlink) directory already exists at the skills path, it is removed first.
 // User-owned files (e.g. .env) present in the installed copy are preserved across the update.
 function installSkillFiles(name) {
-  const agentsSkillDir = path.join(AGENTS_DIR, name);
-  const skillsLinkDir = path.join(SKILLS_DIR, name);
+  const installed = installedName(name);
+  const agentsSkillDir = path.join(AGENTS_DIR, installed);
+  const skillsLinkDir = path.join(SKILLS_DIR, installed);
   if (!isSymlink(skillsLinkDir) && fs.existsSync(skillsLinkDir)) {
     fs.rmSync(skillsLinkDir, { recursive: true, force: true });
   }
   const userDataFiles = collectUserDataFiles(agentsSkillDir);
-  copyDir(path.join(PACKAGE_SKILLS_DIR, name), agentsSkillDir);
+  copyPackageDir(path.join(PACKAGE_SKILLS_DIR, name), agentsSkillDir);
   for (const [rel, content] of userDataFiles) {
     const dest = path.join(agentsSkillDir, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, content);
   }
   ensureSymlink(agentsSkillDir, skillsLinkDir);
+}
+
+// Unprefixed mode claims short names — `notify`, `repo-search`, `better-title`
+// — that a user may already be using for a skill of their own. The manifest
+// records only what this installer put on disk, so an existing directory with
+// no entry in it belongs to somebody else. It is copied into the backup dir
+// before being replaced, and the name is returned so the caller can say out
+// loud whose skill just got taken over.
+function claimsForeignName(name, storedChecksums) {
+  const installed = installedName(name);
+  if (installed === name) return null;            // prefixed mode claims nothing
+  if (storedChecksums[installed]) return null;    // ours already
+  const target = path.join(AGENTS_DIR, installed);
+  if (!isRealDir(target) && !isRealDir(path.join(SKILLS_DIR, installed))) return null;
+  return installed;
 }
 
 // ── Hook setup ─────────────────────────────────────────────────────────────
@@ -773,7 +932,10 @@ function setupRepoSearchNudgeHook(dryRun) {
 // (it is PowerShell, and hooks/ is flat .js only), so it is wired from the
 // skill's installed location rather than from HOOKS_DIR.
 function setupNotifyStopHook(dryRun) {
-  const script = path.join(AGENTS_DIR, 'estack-notify', 'scripts', 'estack-notify-stop.ps1')
+  // The script's own filename never changes; only the skill folder around it
+  // does, when ESTACK_SKILL_PREFIX=none. Flipping the setting repoints this
+  // entry in place via the mentionsScript match below.
+  const script = path.join(AGENTS_DIR, installedName('estack-notify'), 'scripts', 'estack-notify-stop.ps1')
     .replace(/\\/g, '/');
   // The args form avoids quoting a Windows path inside a command string, and it
   // is the shape Claude Code writes itself.
@@ -898,7 +1060,15 @@ async function main() {
       ? (() => { try { return JSON.parse(fs.readFileSync(CHECKSUMS_FILE, 'utf8')); } catch (_) { return {}; } })()
       : {};
     let changed = false;
+    // Both spellings: an install that has been flipped to unprefixed carries
+    // these under their short names.
+    const deprecated = [];
     for (const name of DEPRECATED_SKILLS) {
+      deprecated.push(name);
+      const short = installedName(name);
+      if (short !== name) deprecated.push(short);
+    }
+    for (const name of deprecated) {
       const agentsDir = path.join(AGENTS_DIR, name);
       const skillsDir = path.join(SKILLS_DIR, name);
       let found = false;
@@ -947,14 +1117,21 @@ async function main() {
     process.exit(0);
   }
 
-  // 2. Compute hashes for package skills
+  // The name each skill installs under. Everything past this point that
+  // touches disk or the checksum manifest goes through installedName(); only
+  // reads from PACKAGE_SKILLS_DIR use the package name.
+  const installNames = skillNames.map(installedName);
+
+  // 2. Compute hashes for package skills — of the installed form, so an
+  // unprefixed install's on-disk content matches its stored checksum.
   const packageHashes = {};
   for (const name of skillNames) {
-    packageHashes[name] = computeSkillHash(path.join(PACKAGE_SKILLS_DIR, name));
+    packageHashes[name] = computeSkillHash(path.join(PACKAGE_SKILLS_DIR, name), true);
   }
 
   // 2b. Scan package hooks
   persistStatuslineChoice(DRY_RUN);
+  persistPrefixChoice(DRY_RUN);
   const skipStatusline = statuslineOptedOut();
   const hookFilenames = (fs.existsSync(PACKAGE_HOOKS_DIR)
     ? fs.readdirSync(PACKAGE_HOOKS_DIR).filter((f) => f.endsWith('.js')).sort()
@@ -969,7 +1146,7 @@ async function main() {
 
   const packageHookHashes = {};
   for (const filename of hookFilenames) {
-    packageHookHashes[filename] = computeFileHash(path.join(PACKAGE_HOOKS_DIR, filename));
+    packageHookHashes[filename] = computeFileHash(path.join(PACKAGE_HOOKS_DIR, filename), true);
   }
 
   const startupSourcesUpdated = syncStartupHookSources(DRY_RUN);
@@ -1003,12 +1180,31 @@ async function main() {
     ? fs.readdirSync(PACKAGE_HOOKS_DIR)
         .filter((f) => f.endsWith('.js') && !STARTUP_HOOK_FILENAMES.includes(f))
     : [];
+  //
+  // This is also what reconciles a change to ESTACK_SKILL_PREFIX. The manifest
+  // is keyed by installed name, so after a flip the 24 entries from the old
+  // naming match nothing the package now ships and are retired here, before
+  // step 8 installs the same skills under the other name. It runs ahead of the
+  // --silent and --startup early exits, so the swap happens on a plain session
+  // start rather than needing an explicit npx run.
   const orphans = Object.keys(storedChecksums).filter((key) => (
     key.startsWith('hook:')
       ? !packagedHooks.includes(key.slice(5))
-      : !skillNames.includes(key)
+      : !installNames.includes(key)
   ));
 
+  // A skill leaves the manifest for two very different reasons, and saying
+  // "no longer in the package" for both is a lie the user acts on. If the same
+  // skill is being reinstalled under the other naming, name where it went —
+  // 24 lines of "no longer in the package" reads like the pack was gutted.
+  const renamedTo = (key) => {
+    const counterpart = key.startsWith(SKILL_PREFIX)
+      ? key.slice(SKILL_PREFIX.length)
+      : SKILL_PREFIX + key;
+    return installNames.includes(counterpart) ? counterpart : null;
+  };
+
+  let renamedCount = 0;
   for (const key of orphans) {
     const isHook = key.startsWith('hook:');
     const targets = isHook
@@ -1021,10 +1217,18 @@ async function main() {
       }
       delete storedChecksums[key];
     }
+    const newName = isHook ? null : renamedTo(key);
+    if (newName) renamedCount++;
     if (!SILENT && !STARTUP) {
       console.log((DRY_RUN ? '  [dry run] Would retire: ' : '  Retired: ') +
-        (isHook ? 'hook ' + key.slice(5) : key) + ' (no longer in the package)');
+        (isHook ? 'hook ' + key.slice(5) : key) +
+        (newName ? ' (reinstalling as ' + newName + ')' : ' (no longer in the package)'));
     }
+  }
+  if (renamedCount > 0 && !SILENT && !STARTUP) {
+    console.log('\n  ESTACK_SKILL_PREFIX is ' + (PREFIXED ? "'" + SKILL_PREFIX + "'" : 'none') +
+      ', so ' + renamedCount + ' skill' + (renamedCount !== 1 ? 's are' : ' is') +
+      ' moving to ' + (PREFIXED ? 'prefixed' : 'short') + ' names. Nothing was removed from the pack.\n');
   }
   if (orphans.length > 0 && !DRY_RUN) {
     fs.mkdirSync(CLAUDE_DIR, { recursive: true });
@@ -1036,12 +1240,13 @@ async function main() {
   const modifiedSkills = [];
   const needsUpdate = [];
   for (const name of skillNames) {
-    const agentsSkillDir = path.join(AGENTS_DIR, name);
+    const installed = installedName(name);
+    const agentsSkillDir = path.join(AGENTS_DIR, installed);
     let installedDir = null;
     if (fs.existsSync(agentsSkillDir)) {
       installedDir = agentsSkillDir;
     } else {
-      const legacyDir = path.join(SKILLS_DIR, name);
+      const legacyDir = path.join(SKILLS_DIR, installed);
       if (isRealDir(legacyDir)) {
         installedDir = legacyDir; // old-style install, will be migrated on next write
       }
@@ -1051,14 +1256,14 @@ async function main() {
       continue;
     }
     const currentHash = computeSkillHash(installedDir);
-    if (!storedChecksums[name]) {
+    if (!storedChecksums[installed]) {
       // No stored checksum — skill exists but wasn't installed by us.
       // Treat as locally modified if it differs from the package version.
       if (currentHash !== packageHashes[name]) {
         modifiedSkills.push(name);
         needsUpdate.push(name);
       }
-    } else if (currentHash !== storedChecksums[name]) {
+    } else if (currentHash !== storedChecksums[installed]) {
       // Stored checksum exists but current doesn't match — user modified it
       modifiedSkills.push(name);
       if (currentHash !== packageHashes[name]) {
@@ -1108,15 +1313,15 @@ async function main() {
     const newChecksums = Object.assign({}, storedChecksums);
     for (const name of skillNames) {
       if (modifiedSkills.includes(name)) continue;
-      if (!needsUpdate.includes(name) && fs.existsSync(path.join(AGENTS_DIR, name))) continue;
+      if (!needsUpdate.includes(name) && fs.existsSync(path.join(AGENTS_DIR, installedName(name)))) continue;
       installSkillFiles(name);
-      newChecksums[name] = packageHashes[name];
+      newChecksums[installedName(name)] = packageHashes[name];
     }
     fs.mkdirSync(HOOKS_DIR, { recursive: true });
     for (const filename of hookFilenames) {
       if (modifiedHooks.includes(filename)) continue;
       if (!hooksNeedingUpdate.includes(filename) && fs.existsSync(path.join(HOOKS_DIR, filename))) continue;
-      fs.copyFileSync(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
+      copyPackageFile(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
       newChecksums['hook:' + filename] = packageHookHashes[filename];
     }
     fs.writeFileSync(CHECKSUMS_FILE, JSON.stringify(newChecksums, null, 2));
@@ -1139,22 +1344,23 @@ async function main() {
     const mergeNeededLabels = [];  // display labels with version transitions
 
     for (const name of skillNames) {
+      const installed = installedName(name);
       const newV = getSkillVersion(path.join(PACKAGE_SKILLS_DIR, name));
       if (modifiedSkills.includes(name)) {
         // Backup local version, install new version
-        const oldV = getInstalledSkillVersion(name);
-        backupSkill(name);
+        const oldV = getInstalledSkillVersion(installed);
+        backupSkill(installed);
         installSkillFiles(name);
-        newChecksums[name] = packageHashes[name];
-        mergeNeeded.push(name);
-        mergeNeededLabels.push(withVersion(name, oldV, newV));
+        newChecksums[installed] = packageHashes[name];
+        mergeNeeded.push(installed);
+        mergeNeededLabels.push(withVersion(installed, oldV, newV));
         continue;
       }
-      if (!needsUpdate.includes(name) && fs.existsSync(path.join(AGENTS_DIR, name))) continue;
-      const oldV = getInstalledSkillVersion(name);
+      if (!needsUpdate.includes(name) && fs.existsSync(path.join(AGENTS_DIR, installed))) continue;
+      const oldV = getInstalledSkillVersion(installed);
       installSkillFiles(name);
-      newChecksums[name] = packageHashes[name];
-      updated.push(withVersion(name, oldV, newV));
+      newChecksums[installed] = packageHashes[name];
+      updated.push(withVersion(installed, oldV, newV));
     }
 
     // Install hooks
@@ -1168,7 +1374,7 @@ async function main() {
       if (modifiedHooks.includes(filename)) {
         const oldV = getHookVersion(path.join(HOOKS_DIR, filename));
         backupHook(filename);
-        fs.copyFileSync(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
+        copyPackageFile(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
         newChecksums['hook:' + filename] = packageHookHashes[filename];
         mergeNeededHooks.push(filename);
         mergeNeededHookLabels.push(withVersion(filename, oldV, newV));
@@ -1176,7 +1382,7 @@ async function main() {
       }
       if (!hooksNeedingUpdate.includes(filename) && fs.existsSync(path.join(HOOKS_DIR, filename))) continue;
       const oldV = getHookVersion(path.join(HOOKS_DIR, filename));
-      fs.copyFileSync(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
+      copyPackageFile(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
       newChecksums['hook:' + filename] = packageHookHashes[filename];
       updatedHooks.push(withVersion(filename, oldV, newV));
     }
@@ -1244,12 +1450,27 @@ async function main() {
   // 7. Interactive mode — prompt if modifications detected
   let modifiedAction = null; // 'overwrite', 'skip', or 'merge'
 
+  // Unprefixed mode installs over short names. Anything already sitting on one
+  // of them that this installer did not put there is somebody else's skill, so
+  // say whose name is being taken rather than folding it silently into the
+  // "modified locally" list. It is still backed up and replaced from here.
+  const foreignNames = skillNames
+    .map((name) => claimsForeignName(name, storedChecksums))
+    .filter(Boolean);
+  if (foreignNames.length > 0) {
+    console.log('\nWARNING — ESTACK_SKILL_PREFIX=none installs these skills under names');
+    console.log('that already exist and were not installed by estack:');
+    for (const name of foreignNames) console.log('    - ' + name);
+    console.log('They will be backed up to ' + BACKUP_DIR.replace(HOME, '~') +
+      ' and replaced. Re-run with --prefix to keep the estack- names instead.');
+  }
+
   if (modifiedSkills.length > 0 || modifiedHooks.length > 0) {
     console.log('\nThe following items have been modified locally:');
     if (modifiedSkills.length > 0) {
       console.log('  Skills:');
       for (const name of modifiedSkills) {
-        console.log('    - ' + name);
+        console.log('    - ' + installedName(name));
       }
     }
     if (modifiedHooks.length > 0) {
@@ -1307,32 +1528,37 @@ async function main() {
   const mergedSkills = [];
 
   for (const name of skillNames) {
+    const installed = installedName(name);
+    const isForeign = foreignNames.includes(installed);
     if (modifiedSkills.includes(name)) {
       if (modifiedAction === 'skip') {
-        console.log('  Skipped ' + name + ' (local modifications preserved)');
-        const currentHash = computeSkillHash(path.join(AGENTS_DIR, name)) ||
-                            computeSkillHash(path.join(SKILLS_DIR, name));
-        if (currentHash) newChecksums[name] = currentHash;
+        console.log('  Skipped ' + installed + ' (local modifications preserved)');
+        const currentHash = computeSkillHash(path.join(AGENTS_DIR, installed)) ||
+                            computeSkillHash(path.join(SKILLS_DIR, installed));
+        if (currentHash) newChecksums[installed] = currentHash;
         continue;
       }
-      if (modifiedAction === 'merge') {
-        if (!DRY_RUN) backupSkill(name);
-        mergedSkills.push(name);
-        console.log((DRY_RUN ? '  [dry run] Would back up ' : '  Backed up ') + name + ' → ~/.estack-backup/' + name);
+      // A name claimed from someone else is backed up whichever action was
+      // chosen — "overwrite" is a choice about estack's own skills, and it
+      // should not be what silently destroys a skill estack never installed.
+      if (modifiedAction === 'merge' || isForeign) {
+        if (!DRY_RUN) backupSkill(installed);
+        mergedSkills.push(installed);
+        console.log((DRY_RUN ? '  [dry run] Would back up ' : '  Backed up ') + installed + ' → ~/.estack-backup/' + installed);
       }
       // overwrite or merge — fall through to install
-    } else if (!needsUpdate.includes(name) && fs.existsSync(path.join(AGENTS_DIR, name))) {
+    } else if (!needsUpdate.includes(name) && fs.existsSync(path.join(AGENTS_DIR, installed))) {
       // Already installed and up-to-date
-      if (DRY_RUN) console.log('  [dry run] Up to date (no change): ' + name);
+      if (DRY_RUN) console.log('  [dry run] Up to date (no change): ' + installed);
       continue;
     }
-    const isUpdate = fs.existsSync(path.join(AGENTS_DIR, name)) ||
-                     isRealDir(path.join(SKILLS_DIR, name));
-    const label = withVersion(name,
-      isUpdate ? getInstalledSkillVersion(name) : null,
+    const isUpdate = fs.existsSync(path.join(AGENTS_DIR, installed)) ||
+                     isRealDir(path.join(SKILLS_DIR, installed));
+    const label = withVersion(installed,
+      isUpdate ? getInstalledSkillVersion(installed) : null,
       getSkillVersion(path.join(PACKAGE_SKILLS_DIR, name)));
     if (!DRY_RUN) installSkillFiles(name);
-    newChecksums[name] = packageHashes[name];
+    newChecksums[installed] = packageHashes[name];
     installedCount++;
     if (DRY_RUN) {
       console.log('  [dry run] Would ' + (isUpdate ? 'update ' : 'install ') + label);
@@ -1369,7 +1595,7 @@ async function main() {
     const hookLabel = withVersion(filename,
       isHookUpdate ? getHookVersion(path.join(HOOKS_DIR, filename)) : null,
       getHookVersion(path.join(PACKAGE_HOOKS_DIR, filename)));
-    if (!DRY_RUN) fs.copyFileSync(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
+    if (!DRY_RUN) copyPackageFile(path.join(PACKAGE_HOOKS_DIR, filename), path.join(HOOKS_DIR, filename));
     newChecksums['hook:' + filename] = packageHookHashes[filename];
     installedHookCount++;
     if (DRY_RUN) {
@@ -1416,7 +1642,11 @@ async function main() {
   for (const name of skillNames) {
     const desc = getSkillDescription(path.join(PACKAGE_SKILLS_DIR, name));
     const ver = getSkillVersion(path.join(PACKAGE_SKILLS_DIR, name));
-    console.log('  /' + name + (ver ? ' v' + ver : '') + (desc ? ' — ' + desc : ''));
+    // The description names neighbouring skills, so it gets the same rewrite
+    // the installed copy did — otherwise the listing advertises /estack-notify
+    // on an install where the command is /notify.
+    const shown = PREFIXED ? desc : renameReferences(Buffer.from(desc, 'utf8')).toString('utf8');
+    console.log('  /' + installedName(name) + (ver ? ' v' + ver : '') + (shown ? ' — ' + shown : ''));
   }
 
   if (mergedSkills.length > 0) {

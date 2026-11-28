@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Skill names can drop the `estack-` prefix. `ESTACK_SKILL_PREFIX=none` in `~/.e-stack/.env`, or installing with `--no-prefix`, installs every skill under its short name: `/email-writer` instead of `/estack-email-writer`. Prefixed stays the default and `--prefix` puts it back. The installer rewrites `estack-<short>` to `<short>` in every file as it copies, so the folder name, the `name:` line, cross-skill references in descriptions and bodies, and the self-referencing paths some skills use to run their own scripts all move together. Filenames inside a skill keep their own names — `estack-notify.ps1` still lives in `skills/notify/scripts/`.
+- The setting is read on every install, including the `--silent` and `--startup` auto-updates. Change it in `~/.e-stack/.env` and the next session start reconciles an existing install to it: the names from the old setting are retired from `~/.agents/skills/` and `~/.claude/skills/`, the same skills are reinstalled under the new ones, and the `estack-notify` Stop hook in `settings.json` is repointed. Switching back and forth is safe.
+- Short names like `notify` and `repo-search` are ordinary enough that a user may already have a skill on one. Installing unprefixed over a directory the installer never put there names it in a warning and copies it to `~/.estack-backup/` before replacing it, whichever answer was given to the locally-modified prompt.
+- State directories keep their prefixed names whichever way the setting is set: a skill installed at `~/.agents/skills/flight-planner/` still reads and writes `~/.e-stack/estack-flight-planner/config.json`. `~/.e-stack/` is storage rather than a skill reference, so saved configs, caches, and credentials survive changing the setting, and the statusline keeps finding the flag file the notify skill writes.
+- The installer distinguishes a skill leaving the pack from a skill changing its name. Retiring 24 skills to rename them now reads `Retired: estack-notify (reinstalling as notify)` followed by a line saying the prefix setting is what moved them, instead of 24 lines of `(no longer in the package)`.
+
+### Changed
+- `estack-better-title` skill — now works in Codex as well as Claude Code (2.0.0). The skill starts with `scripts/session.sh`, which reads the environment to work out which agent it is in, resolves that host's session id, reads the title the session already has, and prints the exact rename command. Renaming routes behind the unchanged `scripts/rename.sh` entry point, so an existing `Bash(bash */scripts/rename.sh*)` allow rule in `settings.json` keeps working. Claude Code sessions are still renamed by appending to the session transcript; Codex threads are read with `thread/read` and renamed with `thread/name/set` through the `codex app-server` JSON-RPC API, never by writing Codex's state database directly. Presenting the three options falls back to a numbered list in chat when there is no `AskUserQuestion` tool.
+- `estack-better-title` skill — stops instead of guessing when it cannot tell which agent it is running in: no recognized host, both a Claude Code session and a Codex thread visible because one CLI is driving the other, or a recognized host with no session id. Each case prints what it checked and what the agent should work out before telling the user anything; the nested case can be resolved by setting `ESTACK_BETTER_TITLE_HOST`. `rename.sh` also refuses an id that is not the current session's, so a stale id fails loudly rather than renaming the wrong session.
+
+### Fixed
+- `estack-better-title` skill — the session id no longer comes back blank under the Claude Agent SDK, where only `CLAUDE_CODE_SESSION_ID` is set. The skill no longer depends on Claude Code's `${CLAUDE_SESSION_ID}` and `${CLAUDE_SKILL_DIR}` interpolation at all, which Codex does not do either.
+
 ---
 
 ## [1.0.77] - 2026-09-05
